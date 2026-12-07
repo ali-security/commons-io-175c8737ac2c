@@ -25,6 +25,7 @@ import java.io.Writer;
 import java.text.MessageFormat;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
 
 import org.apache.commons.io.IOUtils;
 
@@ -34,6 +35,8 @@ import junit.framework.TestCase;
  * @author Alejandro Abdelnur
  */
 public class XmlStreamReaderTest extends TestCase {
+    private static final String XML7 = "xml-prolog-encoding-no-version";
+    private static final String XML6 = "xml-prolog-encoding-new-line";
     private static final String XML5 = "xml-prolog-encoding-spaced-single-quotes";
     private static final String XML4 = "xml-prolog-encoding-single-quotes";
     private static final String XML3 = "xml-prolog-encoding-double-quotes";
@@ -58,6 +61,14 @@ public class XmlStreamReaderTest extends TestCase {
         assertEquals(xmlReader.getEncoding(), encoding);
 
         is = getXmlStream("no-bom", XML5, encoding, encoding);
+        xmlReader = new XmlStreamReader(is);
+        assertEquals(xmlReader.getEncoding(), encoding);
+
+        is = getXmlStream("no-bom", XML6, encoding, encoding);
+        xmlReader = new XmlStreamReader(is);
+        assertEquals(xmlReader.getEncoding(), encoding);
+
+        is = getXmlStream("no-bom", XML7, encoding, encoding);
         xmlReader = new XmlStreamReader(is);
         assertEquals(xmlReader.getEncoding(), encoding);
     }
@@ -312,6 +323,70 @@ public class XmlStreamReaderTest extends TestCase {
         assertEquals(xmlReader.getEncoding(), "UTF-8");
     }
 
+    /**
+     * CVE-2024-47554: crafted input must not make {@link XmlStreamReader#ENCODING_PATTERN}
+     * consume excessive CPU through backtracking.
+     */
+    public void testEncodingPatternMaliciousInput() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 40000; i++) {
+            sb.append("<?xml encoding=");
+        }
+        final String input = sb.toString();
+        final boolean[] result = new boolean[2]; // { completed, found }
+        Thread matcherThread = new Thread() {
+            @Override
+            public void run() {
+                boolean found = XmlStreamReader.ENCODING_PATTERN.matcher(input).find();
+                synchronized (result) {
+                    result[1] = found;
+                    result[0] = true;
+                }
+            }
+        };
+        matcherThread.setDaemon(true);
+        matcherThread.start();
+        matcherThread.join(10000);
+        synchronized (result) {
+            assertTrue("ENCODING_PATTERN did not complete within 10 seconds", result[0]);
+            assertFalse(result[1]);
+        }
+    }
+
+    /**
+     * CVE-2024-47554: a crafted XML prolog must be processed without excessive
+     * CPU usage and fall back to the default encoding.
+     */
+    public void testMaliciousXmlProlog() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        while (sb.length() < 4000) {
+            sb.append("<?xml encoding=");
+        }
+        sb.append("?>\n<root/>");
+        String xml = sb.toString();
+        long start = System.currentTimeMillis();
+        XmlStreamReader xmlReader = new XmlStreamReader(new ByteArrayInputStream(xml.getBytes("UTF-8")));
+        long elapsed = System.currentTimeMillis() - start;
+        assertEquals("UTF-8", xmlReader.getEncoding());
+        assertEquals(xml, IOUtils.toString(xmlReader));
+        xmlReader.close();
+        assertTrue("Reading the XML prolog took " + elapsed + " ms", elapsed < 10000);
+    }
+
+    public void testEncodingPatternAnchoredToProlog() throws Exception {
+        assertFalse(XmlStreamReader.ENCODING_PATTERN.matcher(
+                "<root><?xml version=\"1.0\" encoding=\"UTF-16\"?>").find());
+        Matcher m = XmlStreamReader.ENCODING_PATTERN.matcher("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>");
+        assertTrue(m.find());
+        assertEquals("\"ISO-8859-1\"", m.group(1));
+        m = XmlStreamReader.ENCODING_PATTERN.matcher("<?xml version='1.1' encoding='ebcdic-de-273+euro'?>");
+        assertTrue(m.find());
+        assertEquals("'ebcdic-de-273+euro'", m.group(1));
+        m = XmlStreamReader.ENCODING_PATTERN.matcher("<?xml encoding=\"ISO_8859-1:1987\"?>");
+        assertTrue(m.find());
+        assertEquals("\"ISO_8859-1:1987\"", m.group(1));
+    }
+
     // XML Stream generator
 
     private static final int[] NO_BOM_BYTES = {};
@@ -333,6 +408,10 @@ public class XmlStreamReaderTest extends TestCase {
             "<root>{2}</root>");
     private static final MessageFormat XML_WITH_PROLOG = new MessageFormat(
             "<?xml version=\"1.0\"?>\n<root>{2}</root>");
+    private static final MessageFormat XML_WITH_PROLOG_AND_ENCODING_NEW_LINES = new MessageFormat(
+            "<?xml\nversion\n=\n\"1.0\"\nencoding\n=\n\"{1}\"\n?>\n<root>{2}</root>");
+    private static final MessageFormat XML_EXTERNAL_PARSED_ENTITY_NO_VERSION = new MessageFormat(
+            "<?xml\nencoding\n=\n\"{1}\"\n?>\n<root>{2}</root>");
     private static final MessageFormat XML_WITH_PROLOG_AND_ENCODING_DOUBLE_QUOTES = new MessageFormat(
             "<?xml version=\"1.0\" encoding=\"{1}\"?>\n<root>{2}</root>");
     private static final MessageFormat XML_WITH_PROLOG_AND_ENCODING_SINGLE_QUOTES = new MessageFormat(
@@ -351,6 +430,8 @@ public class XmlStreamReaderTest extends TestCase {
         XMLs.put(XML3, XML_WITH_PROLOG_AND_ENCODING_DOUBLE_QUOTES);
         XMLs.put(XML4, XML_WITH_PROLOG_AND_ENCODING_SINGLE_QUOTES);
         XMLs.put(XML5, XML_WITH_PROLOG_AND_ENCODING_SPACED_SINGLE_QUOTES);
+        XMLs.put(XML6, XML_WITH_PROLOG_AND_ENCODING_NEW_LINES);
+        XMLs.put(XML7, XML_EXTERNAL_PARSED_ENTITY_NO_VERSION);
     }
 
     /**
