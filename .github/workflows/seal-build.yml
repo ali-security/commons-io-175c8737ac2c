@@ -1,0 +1,87 @@
+# Build and test Commons IO with Maven, as the project's pom.xml defines it:
+# compile for Java 1.5 (maven.compile.source/target), run the surefire suite
+# configured in pom.xml, and package the jar.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire test selector(s); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.3.9
+    steps:
+      - uses: actions/checkout@v4
+
+      # Oracle JDK 1.5 (the release's Build-Jdk) is not provisionable on a
+      # hosted runner and setup-java no longer serves any JDK 6/7; JDK 8 is the
+      # oldest available and still compiles -source/-target 1.5 bytecode as
+      # the pom requests.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
+            | tar -xz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain
+        run: mvn -v
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS="$(echo '${{ inputs.test-filter }}' | tr ' ' ',')"
+            mvn -B -V clean package -Dtest="$TESTS" -DfailIfNoTests=false
+          else
+            mvn -B -V clean package
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          total = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              total += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0) or 0)
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = s.get("message") or (s.text or "").strip() or "@Ignore (no message)"
+                      skipped.append(f"{tc.get('classname')}.{tc.get('name')}: {reason}")
+          for line in skipped:
+              print("SKIPPED", line)
+          print(f"SUREFIRE TOTAL: tests={total} passed={total-fail-err-skip} failures={fail} errors={err} skipped={skip}")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jar
+          path: target/commons-io-2.0.1.jar
+          if-no-files-found: error
